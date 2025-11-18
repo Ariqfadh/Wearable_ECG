@@ -35,7 +35,7 @@ typedef struct {
     int dataPoint;
     int peak;
     int asys;
-    uint32_t processTime;
+//    uint32_t processTime;
 } SampleMsg;
 /* USER CODE END PTD */
 
@@ -44,10 +44,10 @@ typedef struct {
 #define SAMPLES_PER_PROCESS 2
 #define ADC_BUFFER_SIZE SAMPLES_PER_PROCESS
 
-#define lpfBufferSize 18
+#define lpfBufferSize 30
 #define hpfBufferSize 48
 #define derivBufferSize 5
-#define mwiWindowSize 25
+#define mwiWindowSize 16
 #define REFRACTORY_PERIOD_SAMPLES 40
 #define MSG_QUEUE_SIZE 256
 #define ASYSTOLE_TIMEOUT_SEC 4
@@ -140,17 +140,24 @@ int checkAsystole(int peak);
  * @param input Raw ADC sample
  * @return Filtered sample
  */
+
 int lowPassFilter(int input) {
     long y0;
-    int x6Ptr = (lpfPtr + lpfBufferSize - 6) % lpfBufferSize;
-    int x12Ptr = (lpfPtr + lpfBufferSize - 12) % lpfBufferSize;
-    y0 = 2*lpf_y1 - lpf_y2 + (input) - 2*lpf_buffer[x6Ptr] + lpf_buffer[x12Ptr];
+
+    int x9  = lpf_buffer[(lpfPtr + lpfBufferSize - 9) % lpfBufferSize];
+    int x18 = lpf_buffer[(lpfPtr + lpfBufferSize - 18) % lpfBufferSize];
+
+    y0 = 2*lpf_y1 - lpf_y2 + input - 2*x9 + x18;
+
     lpf_y2 = lpf_y1;
     lpf_y1 = y0;
+
     lpf_buffer[lpfPtr] = input;
     lpfPtr = (lpfPtr + 1) % lpfBufferSize;
-    return (int)(y0>>5);
+
+    return (int)(y0 >> 5);
 }
+
 
 /**
  * @brief High-pass filter implementation for Pan-Tompkins algorithm
@@ -193,7 +200,7 @@ int derivFilter(int input) {
  * @return Squared value
  */
 int squaring(int input) {
-    return (input * input) >> 7;
+    return (input * input) >> 5;
 }
 
 /**
@@ -220,30 +227,49 @@ int movingWindowIntegration(int input) {
  * @param input Moving window integrated sample
  * @return 1 if peak detected, 0 otherwise
  */
-int peakDetection(int input) {
-    sample_count++;
-    int qrs_detected = 0;
+int peakDetection(int mwi)
+{
+    static int prev = 0;
+    static int rising = 0;
+    static int peak_val = 0;
+    static int SPKI = 0;
+    static int NPKI = 0;
+    static int TH = 1500;
+    static int refractory = 0;
+    static int sample = 0;
+    sample++;
 
-    if (refractory_period > 0) {
-        refractory_period--;
-        if (input < threshold1) {
-            npki = (input / 5) + (npki * 4 / 5);
-        }
-    } else {
-        if (input > threshold1) {
-            qrs_detected = 1;
-            spki = (input / 12) + (spki * 11 / 12);
-            lastQrs = sample_count;
-            refractory_period = REFRACTORY_PERIOD_SAMPLES / 2;
-        } else {
-            npki = (input / 5) + (npki * 4 / 5);
+    if (refractory > 0) {
+        refractory--;
+        prev = mwi;
+        return 0;
+    }
+
+    if (mwi > prev) {
+        if (!rising && mwi > TH) {
+            rising = 1;
+            peak_val = mwi;
+        } else if (rising && mwi > peak_val) {
+            peak_val = mwi;
         }
     }
 
-    threshold1 = npki + ((spki - npki) / 8);
-    threshold2 = threshold1 >> 1;
+    if (rising && mwi < prev) {
+        rising = 0;
+        SPKI = (7 * SPKI + peak_val) / 8;
+        TH = NPKI + (SPKI - NPKI) / 4;
+        refractory = 60;
+        prev = mwi;
+        return 1;
+    }
 
-    return qrs_detected;
+    if (!rising && mwi > NPKI) {
+        NPKI = (7 * NPKI + mwi) / 8;
+        TH = NPKI + (SPKI - NPKI) / 4;
+    }
+
+    prev = mwi;
+    return 0;
 }
 
 /**
@@ -271,10 +297,10 @@ void panTompkins_init(void) {
  * @param peak Peak detection result
  * @param idx Sample index
  */
-void enqueueMsg(int mwi, int peak, int idx, uint32_t processTime) {
+void enqueueMsg(int dataPoint, int rpeak, int asys) {
     uint16_t next = (head + 1) % MSG_QUEUE_SIZE;
     if (next != tail) {
-        msgQueue[head] = (SampleMsg){mwi, peak, idx, processTime};
+        msgQueue[head] = (SampleMsg){dataPoint, rpeak, asys};
         head = next;
     }
 }
@@ -352,9 +378,9 @@ int main(void)
     /* USER CODE BEGIN 2 */
     panTompkins_init();
     HAL_TIM_Base_Start(&htim2);
-    //HAL_TIM_Base_Start(&htim3);
+    HAL_TIM_Base_Start(&htim3);
 
-    HAL_ADC_Start_DMA(&hadc1, (uint32_t*)adcBuffer, SAMPLES_PER_PROCESS); //matiin buat dummy
+    HAL_ADC_Start_DMA(&hadc1, (uint32_t*)adcBuffer, SAMPLES_PER_PROCESS);
     //uint32_t lastTick = 0;
     /* USER CODE END 2 */
 
@@ -362,7 +388,7 @@ int main(void)
     /* USER CODE BEGIN WHILE */
     while (1) {
         if (newDataReady) {
-            uint32_t startTime = HAL_GetTick();
+//            uint32_t startTime = HAL_GetTick();
 
             newDataReady = 0;
 
@@ -376,8 +402,8 @@ int main(void)
                 int peakDetection_out = peakDetection(mwi_out);
                 int ifAsystole = checkAsystole(peakDetection_out);
 
-                uint32_t processingTime = HAL_GetTick() - startTime;
-                enqueueMsg(raw, peakDetection_out, ifAsystole, processingTime);
+//                uint32_t processingTime = HAL_GetTick() - startTime;
+                enqueueMsg(hpf_out, peakDetection_out, ifAsystole);
             }
 
             totalSampleCount += SAMPLES_PER_PROCESS;
@@ -389,8 +415,8 @@ int main(void)
             tail = (tail + 1) % MSG_QUEUE_SIZE;
 
             char buf[64];
-            int len = snprintf(buf, sizeof(buf), "%d,%d,%d,%lu\r\n",
-                              msg.dataPoint, msg.peak, msg.asys, msg.processTime);
+            int len = snprintf(buf, sizeof(buf), "%d,%d,%d\r\n",
+                              msg.dataPoint, msg.peak, msg.asys);
             HAL_UART_Transmit(&huart1, (uint8_t*)buf, len, HAL_MAX_DELAY);
             HAL_UART_Transmit(&huart2, (uint8_t*)buf, len, HAL_MAX_DELAY);
         }
